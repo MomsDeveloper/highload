@@ -1,0 +1,132 @@
+name: Issue Handler
+
+on:
+  issues:
+    types: [opened, labeled]
+
+permissions:
+  issues: write
+  contents: write
+  pull-requests: write
+
+jobs:
+  process-issue:
+    # Only run if issue has 'code-agent' label or is newly opened
+    if: |
+      github.event.action == 'opened' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'code-agent')
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create .env file
+        run: |
+          cat > .env <<EOF
+          GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY=${{ github.repository }}
+          GITHUB_BASE_BRANCH=${{ github.event.repository.default_branch }}
+
+          LLM_PROVIDER=${{ secrets.LLM_PROVIDER || 'openai' }}
+
+          OPENAI_API_KEY=${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL=${{ secrets.OPENAI_MODEL || 'gpt-4o-mini' }}
+
+          ANTHROPIC_API_KEY=${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_MODEL=${{ secrets.ANTHROPIC_MODEL || 'claude-3-5-sonnet-20241022' }}
+
+          YANDEX_API_KEY=${{ secrets.YANDEX_API_KEY }}
+          YANDEX_FOLDER_ID=${{ secrets.YANDEX_FOLDER_ID }}
+          YANDEX_MODEL=${{ secrets.YANDEX_MODEL || 'yandexgpt' }}
+
+          GROQ_API_KEY=${{ secrets.GROQ_API_KEY }}
+          GROQ_MODEL=${{ secrets.GROQ_MODEL || 'llama-3.3-70b-versatile' }}
+
+          MAX_ITERATIONS=${{ secrets.MAX_ITERATIONS || '3' }}
+          MAX_FILES_PER_ITERATION=${{ secrets.MAX_FILES_PER_ITERATION || '10' }}
+
+          GIT_USER_NAME=MEGA Code Agent
+          GIT_USER_EMAIL=code-agent@mega.local
+
+          LOG_LEVEL=INFO
+          LOG_FORMAT=json
+          EOF
+
+      - name: Start Code Agent API
+        run: |
+          docker compose up -d code-agent
+
+      - name: Wait for API to be healthy
+        run: |
+          echo "Waiting for Code Agent API to be ready..."
+          max_attempts=30
+          attempt=0
+          while [ $attempt -lt $max_attempts ]; do
+            if curl -f http://localhost:8000/health > /dev/null 2>&1; then
+              echo "✅ Code Agent API is healthy!"
+              break
+            fi
+            echo "Waiting for API... (attempt $((attempt + 1))/$max_attempts)"
+            sleep 2
+            attempt=$((attempt + 1))
+          done
+
+          if [ $attempt -eq $max_attempts ]; then
+            echo "❌ Code Agent API failed to start"
+            docker compose logs code-agent
+            exit 1
+          fi
+
+      - name: Process Issue via API
+        run: |
+          response=$(curl -s -w "\n%{http_code}" -X POST \
+            http://localhost:8000/api/process-issue \
+            -H "Content-Type: application/json" \
+            -d '{"issue_number": ${{ github.event.issue.number }}}')
+
+          http_code=$(echo "$response" | tail -n1)
+          body=$(echo "$response" | head -n-1)
+
+          echo "HTTP Status: $http_code"
+          echo "Response: $body"
+
+          if [ "$http_code" != "200" ]; then
+            echo "❌ API request failed"
+            exit 1
+          fi
+
+          # Check if processing was successful
+          success=$(echo "$body" | jq -r '.success')
+          if [ "$success" != "true" ]; then
+            echo "❌ Issue processing failed"
+            echo "$body" | jq -r '.error'
+            exit 1
+          fi
+
+          echo "✅ Issue processed successfully"
+          echo "$body" | jq -r '.pr_url'
+
+      - name: Upload logs
+        if: always()
+        run: |
+          docker compose logs code-agent > code-agent-logs.txt
+
+      - name: Save logs as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: code-agent-logs-issue-${{ github.event.issue.number }}
+          path: |
+            code-agent-logs.txt
+            logs/
+          retention-days: 7
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker compose down
+          rm -f .env

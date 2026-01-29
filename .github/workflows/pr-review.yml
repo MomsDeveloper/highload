@@ -1,0 +1,165 @@
+name: PR Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows: ["CI Tests"]
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: read
+  statuses: read
+
+jobs:
+  ai-review:
+    # Only run for PRs created by code-agent or with automated label
+    if: |
+      (github.event_name == 'pull_request' &&
+       (contains(github.event.pull_request.labels.*.name, 'code-agent') ||
+        contains(github.event.pull_request.labels.*.name, 'automated'))) ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success')
+
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Get PR number
+        id: pr
+        run: |
+          if [ "${{ github.event_name }}" == "pull_request" ]; then
+            echo "number=${{ github.event.pull_request.number }}" >> $GITHUB_OUTPUT
+          else
+            # For workflow_run events, extract PR number from the workflow
+            PR_NUMBER=$(gh pr list --state open --json number,headRefName \
+              --jq ".[] | select(.headRefName==\"${{ github.head_ref }}\") | .number")
+            echo "number=$PR_NUMBER" >> $GITHUB_OUTPUT
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create .env file
+        run: |
+          cat > .env <<EOF
+          GITHUB_TOKEN=${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY=${{ github.repository }}
+          GITHUB_BASE_BRANCH=${{ github.event.repository.default_branch }}
+
+          LLM_PROVIDER=${{ secrets.LLM_PROVIDER || 'openai' }}
+
+          OPENAI_API_KEY=${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL=${{ secrets.OPENAI_MODEL || 'gpt-4o-mini' }}
+
+          ANTHROPIC_API_KEY=${{ secrets.ANTHROPIC_API_KEY }}
+          ANTHROPIC_MODEL=${{ secrets.ANTHROPIC_MODEL || 'claude-3-5-sonnet-20241022' }}
+
+          YANDEX_API_KEY=${{ secrets.YANDEX_API_KEY }}
+          YANDEX_FOLDER_ID=${{ secrets.YANDEX_FOLDER_ID }}
+          YANDEX_MODEL=${{ secrets.YANDEX_MODEL || 'yandexgpt' }}
+
+          GROQ_API_KEY=${{ secrets.GROQ_API_KEY }}
+          GROQ_MODEL=${{ secrets.GROQ_MODEL || 'llama-3.3-70b-versatile' }}
+
+          LOG_LEVEL=INFO
+          LOG_FORMAT=json
+          EOF
+
+      - name: Start Reviewer Agent API
+        run: |
+          docker compose up -d reviewer-agent
+
+      - name: Wait for API to be healthy
+        run: |
+          echo "Waiting for Reviewer Agent API to be ready..."
+          max_attempts=30
+          attempt=0
+          while [ $attempt -lt $max_attempts ]; do
+            if curl -f http://localhost:8001/health > /dev/null 2>&1; then
+              echo "✅ Reviewer Agent API is healthy!"
+              break
+            fi
+            echo "Waiting for API... (attempt $((attempt + 1))/$max_attempts)"
+            sleep 2
+            attempt=$((attempt + 1))
+          done
+
+          if [ $attempt -eq $max_attempts ]; then
+            echo "❌ Reviewer Agent API failed to start"
+            docker compose logs reviewer-agent
+            exit 1
+          fi
+
+      - name: Wait for CI checks
+        run: |
+          echo "Waiting for CI checks to complete..."
+          sleep 30
+
+      - name: Review PR via API
+        run: |
+          response=$(curl -s -w "\n%{http_code}" -X POST \
+            http://localhost:8001/api/review-pr \
+            -H "Content-Type: application/json" \
+            -d '{"pr_number": ${{ steps.pr.outputs.number }}}')
+
+          http_code=$(echo "$response" | tail -n1)
+          body=$(echo "$response" | head -n-1)
+
+          echo "HTTP Status: $http_code"
+          echo "Response: $body"
+
+          if [ "$http_code" != "200" ]; then
+            echo "❌ API request failed"
+            exit 1
+          fi
+
+          # Check if review was successful
+          success=$(echo "$body" | jq -r '.success')
+          if [ "$success" != "true" ]; then
+            echo "⚠️  Review completed with errors"
+            echo "$body" | jq -r '.error'
+          else
+            echo "✅ PR reviewed successfully"
+            echo "Status: $(echo "$body" | jq -r '.status')"
+            echo "CI Passed: $(echo "$body" | jq -r '.ci_passed')"
+            echo "Issues: $(echo "$body" | jq -r '.issues_count')"
+            echo "Suggestions: $(echo "$body" | jq -r '.suggestions_count')"
+          fi
+
+      - name: Upload logs
+        if: always()
+        run: |
+          docker compose logs reviewer-agent > reviewer-agent-logs.txt
+
+      - name: Save logs as artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: review-results-pr-${{ steps.pr.outputs.number }}
+          path: |
+            reviewer-agent-logs.txt
+            logs/
+          retention-days: 30
+
+      - name: Create review summary
+        if: always()
+        run: |
+          echo "## AI Review Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "PR Number: ${{ steps.pr.outputs.number }}" >> $GITHUB_STEP_SUMMARY
+          echo "Commit: ${{ github.event.pull_request.head.sha || github.sha }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Review completed by MEGA AI Reviewer Agent" >> $GITHUB_STEP_SUMMARY
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker compose down
+          rm -f .env
